@@ -2,18 +2,22 @@ name: Refresh forecast & deploy
 
 on:
   schedule:
-    - cron: "0 13 * * *"      # 13:00 UTC
-    - cron: "0 15 * * *"      # 15:00 UTC
-    - cron: "0 17 * * *"      # 17:00 UTC (multiple runs catch late day-ahead publication / skipped schedules)
+    - cron: "0 13 * * *"
+    - cron: "0 15 * * *"
+    - cron: "0 17 * * *"
+
   workflow_dispatch:
+
   push:
-    branches: [main]
+    branches:
+      - main
     paths-ignore:
       - "README.md"
       - "LICENSE"
 
 permissions:
   contents: write
+  actions: read
   pages: write
   id-token: write
 
@@ -22,49 +26,79 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Heavy 41-zone rebuild runs ONLY on the daily schedule or manual dispatch.
-  # Frontend pushes skip this and deploy the data already committed in the repo.
+
+  # ==========================================================
+  # 1. FORECAST BEREKENEN
+  # ==========================================================
+
   build:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+
     runs-on: ubuntu-latest
+
     strategy:
       fail-fast: false
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -r requirements.txt
-      - name: Build shard ${{ matrix.shard }}
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Build forecast shard
         env:
           ENTSOE_TOKEN: ${{ secrets.ENTSOE_TOKEN }}
           FORECAST_OUT: shard_out
-        run: python -m forecaster.run --shard ${{ matrix.shard }} --shards 8
-      - uses: actions/upload-artifact@v4
+        run: |
+          python -m forecaster.run \
+            --shard ${{ matrix.shard }} \
+            --shards 8
+
+      - name: Upload shard data
+        uses: actions/upload-artifact@v4
         with:
           name: data-${{ matrix.shard }}
           path: shard_out
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 1
 
-  deploy:
+
+  # ==========================================================
+  # 2. FORECASTDATA VERZAMELEN EN PAGES VOORBEREIDEN
+  # ==========================================================
+
+  publish:
     needs: build
-    if: always()
+
+    if: |
+      always() &&
+      (needs.build.result == 'success' ||
+       needs.build.result == 'skipped')
+
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -r requirements.txt
-      # Fresh shard data is only present after a scheduled/dispatch build.
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
       - name: Collect fresh shard data
         if: needs.build.result == 'success'
         uses: actions/download-artifact@v4
@@ -72,36 +106,68 @@ jobs:
           pattern: data-*
           merge-multiple: true
           path: public/data
+
       - name: Rebuild meta.json
         run: python -m forecaster.run --meta-only
+
       - name: Commit refreshed data
         if: needs.build.result == 'success'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+
           git add public/data
+
           if git diff --cached --quiet; then
             echo "No data changes to commit."
             exit 0
           fi
+
           git commit -m "Refresh forecast data [skip ci]"
-          # Another run may push between our checkout and push (concurrent
-          # schedule/dispatch). Rebase onto the latest remote and retry a few times.
+
           for i in 1 2 3 4 5; do
+
             if git push; then
               echo "Pushed on attempt $i."
               exit 0
             fi
-            echo "Push rejected (attempt $i); rebasing onto origin/main and retrying..."
+
+            echo "Push rejected on attempt $i."
+
             git pull --rebase --autostash origin main || true
+
             sleep $((RANDOM % 5 + 2))
+
           done
-          echo "::error::Failed to push refreshed data after 5 attempts."
+
+          echo "::error::Failed to push refreshed data."
           exit 1
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v4
         with:
           path: public
-      - id: deploy
-        uses: actions/deploy-pages@v4
 
+
+  # ==========================================================
+  # 3. GITHUB PAGES PUBLICEREN
+  # ==========================================================
+
+  deploy:
+    needs: publish
+
+    if: needs.publish.result == 'success'
+
+    runs-on: ubuntu-latest
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
